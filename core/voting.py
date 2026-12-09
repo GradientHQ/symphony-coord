@@ -29,7 +29,7 @@ def plan_vote_and_update(
 
     plan_runs item expected fields:
       - "final_text": str
-      - "plan_weight": float (optional, default 0.0)
+      - "plan_weight": float (optional, default 0.0; when no run carries a positive weight the vote falls back to plurality, one count per run)
       - "step_records": List[dict] (optional)
            each record may contain "x": List[float]
 
@@ -47,6 +47,8 @@ def plan_vote_and_update(
       - winner bonus update:
         for winner plan only, for each step_record with list x:
           selector.update(x, win_bonus)
+      - ties are broken in favour of the earliest plan run, deterministically.
+      - when no positive weight is supplied, score holds plurality counts, not weighted sums.
     """
     if bonus_policies is None:
         bonus_policies = ["linucb", "linucb_cold", "linucb_warm", "linucb_warm2"]
@@ -75,15 +77,27 @@ def plan_vote_and_update(
             w = 0.0
         weights.append(w)
 
-    # weighted vote
+    # Weighted vote. When no run carries a positive weight (weights
+    # absent, None or 0.0) the weighted vote is meaningless, every
+    # ballot weighs zero, so fall back to plurality: one count per run.
     score: Dict[str, float] = {}
-    for k, w in zip(keys, weights):
-        score[k] = score.get(k, 0.0) + float(w)
-
-    if score:
-        win_key = max(score.items(), key=lambda kv: kv[1])[0]
+    if any(w > 0.0 for w in weights):
+        for k, w in zip(keys, weights):
+            score[k] = score.get(k, 0.0) + float(w)
     else:
-        win_key = keys[0] if keys else ""
+        for k in keys:
+            score[k] = score.get(k, 0.0) + 1.0
+
+    # Ties go to the earliest plan run, deterministically. Iterating
+    # in plan order and keeping only a strictly greater score makes
+    # the first run to reach the maximum the winner.
+    win_key = ""
+    best = None
+    for k in keys:
+        s = score.get(k, 0.0)
+        if best is None or s > best:
+            best = s
+            win_key = k
 
     # winner bonus update (only for LinUCB-like policies)
     if selector is not None and policy_name in bonus_policies:
@@ -96,8 +110,11 @@ def plan_vote_and_update(
                     try:
                         selector.update(x, float(win_bonus))
                     except TypeError:
-                        # in case selector.update signature differs
-                        selector.update(x, win_bonus)
+                        # in case selector.update takes keyword arguments
+                        # (e.g. update(x=..., reward=...)), retry that way;
+                        # the old fallback retried the identical call, so a
+                        # TypeError raised once would raise again uncaught.
+                        selector.update(x=x, reward=float(win_bonus))
 
     return {"win_key": win_key, "keys": keys, "weights": weights, "score": score}
 
